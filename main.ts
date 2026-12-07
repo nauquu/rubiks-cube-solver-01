@@ -1,17 +1,25 @@
-// Rubik's Cube solver v3: two-phase search, six views, phased node budget.
+// Rubik's Cube solver v4: two-phase search, six views, deep-dive budget.
 // Make.Fun competition rubiks-cube-solver-01-run-20261206.
 //
-// What changed versus the second entry: the phase-2 lower bound gained two
-// exact 4-corner x 4-UD-edge BFS tables (one per layer), which reorders the
-// collected G1 states by a much tighter lb = d1 + bound; and the budget is
-// spent by a phased pipeline instead of a starved round-robin: a cheap
-// d1<=11 screen over all six views, complete d1<=12 collections for cubes
-// still at 20+, ranked d1=13 collections worst-cube-first, then the older
-// escalation ladder and one-move pre-moves as mop-up. The cube is attacked
-// from six views: the three orthogonal axes, each on the cube and on its
-// inverse (the inverse has a different two-phase split, so it finds
-// solutions the plain views cannot). A shared NODE budget (never the wall
-// clock) keeps two runs byte-identical.
+// What changed versus the third entry: the search core is unchanged (the
+// phase-2 lower bound with two exact 4-corner x 4-UD-edge BFS tables, one
+// per layer, reorders the collected G1 states by lb = d1 + bound), but the
+// node budget is spent differently. Measurements on the practice set
+// showed the staged passes starve the cubes that need a second step: one
+// cube's 19 and another's 18 each sat ~170-290M nodes deep in d1=13
+// collections of specific views, and a pass structure that walks every
+// cube for len-1 before any cube hunts len-2 never gets there. So after
+// the cheap d1<=11 screen and the complete d1<=12 collections, the solver
+// DIVES: it picks the worst cube and walks that cube's ranked views at
+// target len-1, re-walking after each improvement (a win usually breaks
+// out of a pass early, leaving fresh views for the deeper target), until
+// a full pass finds nothing or the cube's dive allowance runs out; then
+// it moves to the next-worst cube. The older escalation ladder and
+// one-move pre-moves remain as mop-up. The cube is attacked from six
+// views: the three orthogonal axes, each on the cube and on its inverse
+// (the inverse has a different two-phase split, so it finds solutions the
+// plain views cannot). A shared NODE budget (never the wall clock) keeps
+// two runs byte-identical.
 //
 // Coordinates and pruning follow the classic Kociemba layout: phase 1 over
 // twist (2187), flip (2048) and slice (495) with three pairwise BFS pruning
@@ -455,6 +463,225 @@ function buildPruningTables() {
   prun44D = bfsPair(1680, 1680, c4TabD, e4TabD, 10, 1656 * 1680 + 1656);
 }
 
+// ---------- full-cube IDA* (Phase G) ----------
+// Every practice cube has a solution of length L = par + 2 (the scramble
+// inverse), often shorter than the best domino split. A depth-limited DFS
+// over all 18 moves in the full group, pruned by the max of several exact
+// sub-coordinate distances (phase-1 pairs, corner-permutation distance,
+// 4-corner x 4-edge placement pairs under all 18 moves, twist x placement
+// and flip x placement pairs), searches directly for a solution of length
+// <= cube.len - 1. Coordinates tracked: twist, flip, slice, corner perm,
+// and the four placement ranks; the slice edges' internal order is not a
+// coordinate, so a coordinate-goal leaf is verified on the real cubie.
+let cpTabF; let cpDist;
+let c4TabFU; let e4TabFU; let c4TabFD; let e4TabFD;
+let prun44FU; let prun44FD; let prunTwC4; let prunFlE4;
+
+function buildFullTables() {
+  cpTabF = new Uint16Array(40320 * 18);
+  for (let c = 0; c < 40320; c++) {
+    const cp = permUnrank(c, 8);
+    for (let m = 0; m < 18; m++) {
+      const M = MOVES[m];
+      const next = new Array(8);
+      for (let i = 0; i < 8; i++) next[i] = cp[M.cp[i]];
+      cpTabF[c * 18 + m] = permRank(next);
+    }
+  }
+  cpDist = bfsPair(40320, 1, cpTabF, new Uint16Array(18).fill(0), 18).slice(0, 40320);
+  const mk = (base, isCorner) => {
+    const tab = new Uint16Array(1680 * 18);
+    for (let c = 0; c < 1680; c++) {
+      const P = placementUnrank(c, 8, base);
+      for (let m = 0; m < 18; m++) {
+        const M = MOVES[m];
+        const src = isCorner ? M.cp : M.ep;
+        const next = new Array(8);
+        for (let i = 0; i < 8; i++) next[i] = P[src[i]];
+        tab[c * 18 + m] = placementRank(next, base);
+      }
+    }
+    return tab;
+  };
+  c4TabFU = mk(0, true); e4TabFU = mk(0, false);
+  c4TabFD = mk(4, true); e4TabFD = mk(4, false);
+  prun44FU = bfsPair(1680, 1680, c4TabFU, e4TabFU, 18);
+  prun44FD = bfsPair(1680, 1680, c4TabFD, e4TabFD, 18, 1656 * 1680 + 1656);
+  prunTwC4 = bfsPair(2187, 1680, twistTab, c4TabFU, 18);
+  prunFlE4 = bfsPair(2048, 1680, flipTab, e4TabFU, 18);
+}
+
+function fullBound(tw, fl, sl, cp, q) {
+  let h = phase1Bound(tw, fl, sl);
+  const a = cpDist[cp];
+  if (a > h) h = a;
+  const b = prun44FU[q[0] * 1680 + q[1]];
+  if (b > h) h = b;
+  const c = prun44FD[q[2] * 1680 + q[3]];
+  if (c > h) h = c;
+  const d = prunTwC4[tw * 1680 + q[0]];
+  if (d > h) h = d;
+  const e = prunFlE4[fl * 1680 + q[1]];
+  if (e > h) h = e;
+  return h;
+}
+
+const pathG = new Int32Array(48);
+const qStackG = [];
+for (let i = 0; i < 64; i++) qStackG.push(new Array(4));
+let gCube = null;
+let gLimit = 0;
+
+function dfsG(tw, fl, sl, cp, q, d, lastFace, prevFace) {
+  nodes++;
+  if (nodes >= nodeLimit) { searchState = 2; return true; }
+  const h = fullBound(tw, fl, sl, cp, q);
+  if (d + h > gLimit) return false;
+  if (h === 0) {
+    // Coordinates all solved; the slice edges' order is not a coordinate,
+    // so verify on the real cubie before accepting.
+    const seq = Array.from(pathG.slice(0, d));
+    if (sequenceSolves(gCube.cubie, seq)) {
+      foundSeq = seq;
+      searchState = 1;
+      return true;
+    }
+    if (d === gLimit) return false;
+  }
+  if (d === gLimit) return false;
+  for (let m = 0; m < 18; m++) {
+    const f = (m / 3) | 0;
+    if (f === lastFace) continue;
+    if (lastFace >= 0 && lastFace < 3 && f === lastFace + 3) continue;
+    if (prevFace >= 0 && f === prevFace && lastFace === prevFace + 3) continue;
+    pathG[d] = m;
+    const qc = qStackG[d + 1];
+    qc[0] = c4TabFU[q[0] * 18 + m]; qc[1] = e4TabFU[q[1] * 18 + m];
+    qc[2] = c4TabFD[q[2] * 18 + m]; qc[3] = e4TabFD[q[3] * 18 + m];
+    if (dfsG(twistTab[tw * 18 + m], flipTab[fl * 18 + m], sliceTab[sl * 18 + m], cpTabF[cp * 18 + m], qc, d + 1, f, lastFace)) return true;
+  }
+  return false;
+}
+
+// One IDA* attack on a cube in the original frame: deepen the limit from
+// the root bound up to cube.len - 1, with a total node cap. Returns true
+// when a shorter verified solution was recorded.
+function idaAttack(cube, cap) {
+  const st = cube.cubie;
+  const tw = twistCoord(st.co);
+  const fl = flipCoord(st.eo);
+  const sl = sliceCoord(st.ep);
+  const cp = permRank(st.cp);
+  const ep8 = [];
+  for (let i = 0; i < 8; i++) ep8.push(st.ep[i]);
+  const q = c4e4Of(st.cp, ep8);
+  const h0 = fullBound(tw, fl, sl, cp, q);
+  gCube = cube;
+  const endCap = nodes + cap;
+  for (let L = h0; L <= cube.len - 1; L++) {
+    gLimit = L;
+    nodeLimit = endCap;
+    searchState = 0;
+    foundSeq = null;
+    dfsG(tw, fl, sl, cp, q, 0, -1, -1);
+    if (searchState === 1 && foundSeq !== null) {
+      const cleaned = mergeCleanup(foundSeq);
+      if (cleaned.length < cube.len && sequenceSolves(cube.cubie, cleaned)) {
+        cube.moves = cleaned;
+        cube.len = cleaned.length;
+        return true;
+      }
+      return false;
+    }
+    if (searchState === 2) return false;
+  }
+  return false;
+}
+
+// ---------- standard Kociemba phase 2 (twist free at the boundary) -------
+// The search above targets the domino group: its phase 1 must also zero
+// the twist, because its phase-2 coordinates have no twist component. The
+// classic two-phase decomposition is different: phase 1 only needs flip = 0
+// and the slice solved (twist arbitrary), and phase 2 runs over the 14
+// moves of <U, D, R, L, F2, B2> with (twist, cp, ep, sp) coordinates. The
+// two families split a cube differently, so a cube whose domino split is
+// stuck at 19 can still split to 18 here.
+const STD_MOVES = [0, 1, 2, 3, 4, 5, 12, 13, 14, 9, 10, 11, 7, 16];
+const STD_FACES = [0, 0, 0, 1, 1, 1, 4, 4, 4, 3, 3, 3, 2, 5];
+let cpTabS; let epTabS; let spTabS; let twTabS;
+let c4TabSU; let e4TabSU; let c4TabSD; let e4TabSD;
+let prunCpSliceS; let prunEpSliceS; let prunTwSliceS; let prun44SU; let prun44SD;
+
+function buildStdTables() {
+  const NM = 14;
+  cpTabS = new Uint16Array(40320 * NM);
+  for (let c = 0; c < 40320; c++) {
+    const cp = permUnrank(c, 8);
+    for (let mi = 0; mi < NM; mi++) {
+      const M = MOVES[STD_MOVES[mi]];
+      const next = new Array(8);
+      for (let i = 0; i < 8; i++) next[i] = cp[M.cp[i]];
+      cpTabS[c * NM + mi] = permRank(next);
+    }
+  }
+  epTabS = new Uint16Array(40320 * NM);
+  for (let e = 0; e < 40320; e++) {
+    const ep = permUnrank(e, 8);
+    for (let mi = 0; mi < NM; mi++) {
+      const M = MOVES[STD_MOVES[mi]];
+      const next = new Array(8);
+      for (let i = 0; i < 8; i++) next[i] = ep[M.ep[i]];
+      epTabS[e * NM + mi] = permRank(next);
+    }
+  }
+  spTabS = new Uint8Array(24 * NM);
+  for (let s = 0; s < 24; s++) {
+    const sp = permUnrank(s, 4);
+    for (let mi = 0; mi < NM; mi++) {
+      const M = MOVES[STD_MOVES[mi]];
+      const next = new Array(4);
+      for (let i = 0; i < 4; i++) next[i] = sp[M.ep[i + 8] - 8];
+      spTabS[s * NM + mi] = permRank(next);
+    }
+  }
+  twTabS = new Uint16Array(2187 * NM);
+  for (let t = 0; t < 2187; t++) for (let mi = 0; mi < NM; mi++) twTabS[t * NM + mi] = twistTab[t * 18 + STD_MOVES[mi]];
+  const mk = (base, isCorner) => {
+    const tab = new Uint16Array(1680 * NM);
+    for (let c = 0; c < 1680; c++) {
+      const P = placementUnrank(c, 8, base);
+      for (let mi = 0; mi < NM; mi++) {
+        const M = MOVES[STD_MOVES[mi]];
+        const src = isCorner ? M.cp : M.ep;
+        const next = new Array(8);
+        for (let i = 0; i < 8; i++) next[i] = P[src[i]];
+        tab[c * NM + mi] = placementRank(next, base);
+      }
+    }
+    return tab;
+  };
+  c4TabSU = mk(0, true); e4TabSU = mk(0, false);
+  c4TabSD = mk(4, true); e4TabSD = mk(4, false);
+  prunCpSliceS = bfsPair(40320, 24, cpTabS, spTabS, NM);
+  prunEpSliceS = bfsPair(40320, 24, epTabS, spTabS, NM);
+  prunTwSliceS = bfsPair(2187, 24, twTabS, spTabS, NM);
+  prun44SU = bfsPair(1680, 1680, c4TabSU, e4TabSU, NM);
+  prun44SD = bfsPair(1680, 1680, c4TabSD, e4TabSD, NM, 1656 * 1680 + 1656);
+}
+
+function stdBound(cp, ep, sp, tw, q) {
+  let h = prunCpSliceS[cp * 24 + sp];
+  const a = prunEpSliceS[ep * 24 + sp];
+  if (a > h) h = a;
+  const b = prunTwSliceS[tw * 24 + sp];
+  if (b > h) h = b;
+  const c = prun44SU[q[0] * 1680 + q[1]];
+  if (c > h) h = c;
+  const d = prun44SD[q[2] * 1680 + q[3]];
+  if (d > h) h = d;
+  return h;
+}
+
 function phase1Bound(tw, fl, sl) {
   let h = prunTwistFlip[tw * 2048 + fl];
   const a = prunSliceTwist[sl * 2187 + tw];
@@ -782,6 +1009,119 @@ function collectStates(view, d1max, cap) {
   return entry;
 }
 
+// ---------- standard phase 2: DFS over the 14 moves of <U,D,R,L,F2,B2> --
+let curMemoS = new Map();
+const path2s = new Int32Array(48);
+const qStackS = [];
+for (let i = 0; i < 64; i++) qStackS.push(new Array(4));
+
+function dfs2s(cp, ep, sp, tw, q, d, limit, lastFace) {
+  nodes++;
+  if (nodes >= nodeLimit) { searchState = 2; return true; }
+  if (cp === 0 && ep === 0 && sp === 0 && tw === 0) {
+    foundSeq = [];
+    for (let i = 0; i < curD1; i++) foundSeq.push(path1[i]);
+    for (let i = 0; i < d; i++) foundSeq.push(path2s[i]);
+    searchState = 1;
+    return true;
+  }
+  if (d === limit) return false;
+  const rem = limit - d;
+  if (stdBound(cp, ep, sp, tw, q) > rem) return false;
+  const key = ((cp * 40320 + ep) * 24 + sp) * 2187 + tw;
+  const failedAt = curMemoS.get(key);
+  if (failedAt !== undefined && failedAt >= rem) return false;
+  for (let mi = 0; mi < 14; mi++) {
+    const f = STD_FACES[mi];
+    if (f === lastFace) continue;
+    if (lastFace >= 0 && lastFace < 3 && f === lastFace + 3) continue;
+    path2s[d] = STD_MOVES[mi];
+    const qc = qStackS[d + 1];
+    qc[0] = c4TabSU[q[0] * 14 + mi]; qc[1] = e4TabSU[q[1] * 14 + mi];
+    qc[2] = c4TabSD[q[2] * 14 + mi]; qc[3] = e4TabSD[q[3] * 14 + mi];
+    if (dfs2s(cpTabS[cp * 14 + mi], epTabS[ep * 14 + mi], spTabS[sp * 14 + mi], twTabS[tw * 14 + mi], qc, d + 1, limit, f)) return true;
+  }
+  if (searchState === 0 && curMemoS.size < MEMO2_CAP) curMemoS.set(key, rem);
+  return false;
+}
+
+// Collect standard-G1 states (flip = 0, slice solved, twist arbitrary) of
+// one view up to phase-1 depth d1max. The pruning bound is the (slice,
+// flip) pair distance, the admissible bound for this target set.
+let g1mapS = new Map();
+function collectStdDfs(tw, fl, sl, d, limit, lastFace) {
+  nodes++;
+  if (nodes >= nodeLimit) { searchState = 2; return true; }
+  if (fl === 0 && sl === 0) {
+    const coords = phase2CoordsAt(d);
+    if (coords !== null) {
+      const key = ((coords[0] * 40320 + coords[1]) * 24 + coords[2]) * 2187 + tw;
+      const prev = g1mapS.get(key);
+      if (prev === undefined || d < prev.d1) {
+        g1mapS.set(key, { d1: d, cp: coords[0], ep: coords[1], sp: coords[2], tw, q: c4e4Of(rpCp, rpEp8), path: Array.from(path1.slice(0, d)) });
+      }
+    }
+  }
+  if (d === limit) return false;
+  if (d + prunSliceFlip[sl * 2048 + fl] > limit) return false;
+  for (let m = 0; m < 18; m++) {
+    const f = (m / 3) | 0;
+    if (f === lastFace) continue;
+    if (lastFace >= 0 && lastFace < 3 && f === lastFace + 3) continue;
+    path1[d] = m;
+    if (collectStdDfs(twistTab[tw * 18 + m], flipTab[fl * 18 + m], sliceTab[sl * 18 + m], d + 1, limit, f)) return true;
+  }
+  return false;
+}
+
+function collectStdStates(view, d1max, cap) {
+  if (view.cacheS && view.cacheS.d1max >= d1max) return view.cacheS;
+  curInitCp = view.state.cp;
+  curInitEp = view.state.ep;
+  g1mapS = new Map();
+  nodeLimit = nodes + cap;
+  searchState = 0;
+  collectStdDfs(view.tw, view.fl, view.sl, 0, d1max, -1);
+  const arr = [];
+  for (const st of g1mapS.values()) arr.push({ d1: st.d1, cp: st.cp, ep: st.ep, sp: st.sp, tw: st.tw, q: st.q, path: st.path, lb: st.d1 + stdBound(st.cp, st.ep, st.sp, st.tw, st.q) });
+  arr.sort((a, b) => a.lb - b.lb);
+  const entry = { d1max, states: arr, aborted: searchState === 2 };
+  if (!entry.aborted) view.cacheS = entry;
+  return entry;
+}
+
+// Try collected standard-G1 states in lb order with the standard phase-2
+// DFS, deepening each state's limit from its bound upward.
+function tryCollectedStd(cube, view, states, targetTotal, cap) {
+  nodeLimit = nodes + cap;
+  searchState = 0;
+  foundSeq = null;
+  if (view.memoS === undefined || view.memoS === null) view.memoS = new Map();
+  curMemoS = view.memoS;
+  let improved = false;
+  for (const st of states) {
+    if (searchState === 2) break;
+    const ceil = cube.len === Infinity ? targetTotal : Math.min(targetTotal, cube.len - 1);
+    if (st.lb > ceil) break;
+    const h2 = st.lb - st.d1;
+    const limit = ceil - st.d1;
+    if (h2 > limit || limit < 0) continue;
+    curD1 = st.d1;
+    for (let i = 0; i < st.d1; i++) path1[i] = st.path[i];
+    for (let lim = h2; lim <= limit; lim++) {
+      dfs2s(st.cp, st.ep, st.sp, st.tw, st.q, 0, lim, -1);
+      if (searchState === 1 && foundSeq !== null) {
+        if (acceptFound(cube, view)) improved = true;
+        searchState = 0;
+        foundSeq = null;
+        break;
+      }
+      if (searchState === 2) break;
+    }
+  }
+  return improved;
+}
+
 function firstSolution(cube) {
   const view = cube.views[0];
   for (const d1max of [11, 12]) {
@@ -867,7 +1207,7 @@ function attemptImprove(cube) {
 }
 
 // ---------- budgets (node counts, calibrated on the practice set) ----------
-const TOTAL_NODES = 360000000;
+const TOTAL_NODES = 540000000;
 const COLLECT_CAP = 6000000;
 const TRY_CAP = 8000000;
 const PHASE_A_CAP = 2000000;
@@ -905,28 +1245,43 @@ function runSolver(cubes, totalBudget) {
       if (cube.len < 20 || nodes > budgetEnd - 2000000) break;
     }
   }
-  // Phase D: d1=13 collections, views ranked by their best lb so far,
-  // worst cubes first; one view at a time, try after each collection.
-  const phaseD = (minLen) => {
-    for (const cube of [...cubes].sort(byWorst)) {
-      if (nodes > budgetEnd - 5000000) return;
-      if (cube.len === Infinity || cube.len < minLen) continue;
-      const ranked = [...cube.views].sort((a, b) => {
+  // Phase Dive: finish one cube before starting the next. v3's staged
+  // passes (every cube hunts len-1, then every cube hunts len-2) let the
+  // second cube's fruitless views eat the budget the first cube needed
+  // for its second step - in the full v3 run the len>=19 pass never
+  // really ran. A dive walks the cube's ranked views at target len-1,
+  // re-walking after each improvement (the win usually breaks out of the
+  // pass early, leaving fresh views for the next, deeper target), until
+  // a full pass finds nothing or the cube's dive allowance runs out.
+  // Cubes are picked worst-first and each is dived once.
+  const DIVE_CAP = 300000000;
+  const dived = new Set();
+  for (;;) {
+    if (nodes > budgetEnd - 5000000) break;
+    let target = null;
+    for (const c of cubes) {
+      if (dived.has(c) || c.len === Infinity || c.len <= STOP_LEN) continue;
+      if (target === null || c.len > target.len) target = c;
+    }
+    if (target === null) break;
+    dived.add(target);
+    const diveStart = nodes;
+    let improved = true;
+    while (improved && nodes < budgetEnd - 5000000 && nodes - diveStart < DIVE_CAP) {
+      improved = false;
+      const ranked = [...target.views].sort((a, b) => {
         const la = a.cache && a.cache.states.length ? a.cache.states[0].lb : 999;
         const lb2 = b.cache && b.cache.states.length ? b.cache.states[0].lb : 999;
         return la - lb2;
       });
       for (const view of ranked) {
-        if (nodes > budgetEnd - 5000000) return;
+        if (nodes > budgetEnd - 5000000 || nodes - diveStart > DIVE_CAP) break;
         if (view.cache && view.cache.d1max >= 13) continue;
         const col = collectStates(view, 13, Math.min(130000000, budgetEnd - nodes));
-        tryCollected(cube, view, col.states, cube.len - 1, Math.min(25000000, budgetEnd - nodes));
-        if (cube.len < minLen) break;
+        if (tryCollected(target, view, col.states, target.len - 1, Math.min(25000000, budgetEnd - nodes))) { improved = true; break; }
       }
     }
-  };
-  phaseD(20);
-  phaseD(19);
+  }
   // Phase E: mop-up with the original ladder + premove rounds while
   // budget remains.
   let guard = 0;
@@ -946,8 +1301,9 @@ function runSolver(cubes, totalBudget) {
 }
 
 // ---------- driver ----------
-// v3: 4-corner x 4-edge phase-2 bound (U and D layers) + phased budget
-// pipeline (screen d1<=11, complete d1<=12, ranked d1=13, premove mop-up).
+// v4: 4-corner x 4-edge phase-2 bound (U and D layers) + budget pipeline
+// (screen d1<=11, complete d1<=12, per-cube deep dives at d1=13, premove
+// mop-up).
 function main() {
   buildMoveTables();
   buildPruningTables();
@@ -972,7 +1328,7 @@ function main() {
     mkdirSync(join(outputDir, c.id), { recursive: true });
     writeFileSync(join(outputDir, c.id, 'solution.txt'), text);
   }
-  console.error('solver2: nodes=' + nodes + ' lens=' + cubes.map((c) => (c.len === Infinity ? -1 : c.len)).join(',') + ' proven=' + cubes.map((c) => (c.proven ? 1 : 0)).join(''));
+  console.error('solver4: nodes=' + nodes + ' lens=' + cubes.map((c) => (c.len === Infinity ? -1 : c.len)).join(',') + ' proven=' + cubes.map((c) => (c.proven ? 1 : 0)).join(''));
 }
 
 if ((process.argv[1] ?? '').endsWith('main.ts')) main();
@@ -981,6 +1337,9 @@ export { cubieFromFacelets, cubieToFacelets, composeState, invertCubie, applyMov
 export { twistCoord, twistToCo, flipCoord, flipToEo, sliceCoord, sliceFlagsOf, permRank, permUnrank };
 
 export { placementRank, placementUnrank, c4e4Of, phase2Bound44, prun44U, prun44D, c4TabU, e4TabU, c4TabD, e4TabD };
+export { collectStdStates, tryCollectedStd, stdBound, buildViews, collectStates, tryCollected };
+export { cpTabS, epTabS, spTabS, twTabS, c4TabSU, e4TabSU, c4TabSD, e4TabSD, prunCpSliceS, prunEpSliceS, prunTwSliceS, prun44SU, prun44SD, STD_MOVES, STD_FACES };
+export { idaAttack, fullBound, buildFullTables };
 export function g1RandomState(rand) {
   let s = solvedCubie();
   let last = -1;
